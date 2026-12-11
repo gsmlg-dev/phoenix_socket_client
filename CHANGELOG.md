@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Discard late frames and encoding results from a retired connection.
+- Use the configured codec during message processor restarts, including the
+  interval before the registry removes the old process.
 - Retain telemetry filter defaults when configuring just one filter, so socket
   connection spans can finish with a partial configuration.
 

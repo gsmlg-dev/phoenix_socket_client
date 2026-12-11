@@ -635,7 +635,34 @@ defmodule Phoenix.SocketClient.Socket do
        when count >= max,
        do: {:error, :queue_full, state}
 
-  defp enqueue_encode(message, %{message_processor: processor} = state) when is_pid(processor) do
+  defp enqueue_encode(message, %{message_processor: cached} = state) when is_pid(cached) do
+    processor =
+      if Process.alive?(cached),
+        do: cached,
+        else: get_process_pid(state.sup_pid, :message_processor)
+
+    state = %{state | message_processor: processor}
+
+    if processor,
+      do: enqueue_processor(message, state),
+      else: enqueue_encode(message, state)
+  end
+
+  defp enqueue_encode(message, state) do
+    {codec, opts} = codec_configuration(state)
+
+    case Phoenix.SocketClient.Codec.encode(codec, message, opts) do
+      {:ok, frame} ->
+        send_frame(state.transport_pid, frame)
+        {:sent, state}
+
+      {:error, reason} ->
+        {:error, reason, state}
+    end
+  end
+
+  # Refresh only before admission. An enqueue error is returned without replay.
+  defp enqueue_processor(message, %{message_processor: processor} = state) do
     ref = make_ref()
 
     case Phoenix.SocketClient.MessageProcessor.encode(processor, message, self(), ref) do
@@ -646,19 +673,6 @@ defmodule Phoenix.SocketClient.Socket do
            | to_send_r: [{ref, message} | state.to_send_r],
              to_send_count: state.to_send_count + 1
          }}
-
-      {:error, reason} ->
-        {:error, reason, state}
-    end
-  end
-
-  defp enqueue_encode(message, state) do
-    {codec, opts} = codec_configuration(state)
-
-    case Phoenix.SocketClient.Codec.encode(codec, message, opts) do
-      {:ok, frame} ->
-        send_frame(state.transport_pid, frame)
-        {:sent, state}
 
       {:error, reason} ->
         {:error, reason, state}

@@ -101,7 +101,7 @@ defmodule Phoenix.SocketClient do
 
       registry_name ->
         case Registry.lookup(registry_name, name) do
-          [{pid, _}] when is_pid(pid) -> pid
+          [{pid, _}] when is_pid(pid) -> if Process.alive?(pid), do: pid, else: nil
           _ -> nil
         end
     end

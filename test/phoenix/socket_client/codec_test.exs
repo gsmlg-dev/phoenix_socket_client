@@ -165,9 +165,104 @@ defmodule Phoenix.SocketClient.CodecTest do
     processor = Client.get_process_pid(root, :message_processor)
     :ok = Supervisor.terminate_child(root, :message_processor)
     refute Process.alive?(processor)
-    inbound = :erlang.term_to_binary(["j", "r", "test:fallback", "event", %{"data" => <<255>>}])
-    assert {:noreply, _} = Socket.handle_info({:receive_binary, inbound, self()}, state)
-    assert_receive %Message{topic: "test:fallback", payload: %{"data" => <<255>>}}
+    assert eventually(fn -> Registry.lookup(registry, :message_processor) == [] end)
+
+    owner = self()
+
+    stale =
+      spawn(fn ->
+        {:ok, _} = Registry.register(registry, :message_processor, nil)
+        send(owner, {:registered, self()})
+
+        receive do
+          :stop -> :ok
+        end
+      end)
+
+    monitor = Process.monitor(stale)
+    assert_receive {:registered, ^stale}
+    [{_id, partition, _type, _modules}] = Supervisor.which_children(registry)
+    :ok = :sys.suspend(partition)
+
+    try do
+      Process.exit(stale, :kill)
+      assert_receive {:DOWN, ^monitor, :process, ^stale, :killed}
+      assert [{^stale, nil}] = Registry.lookup(registry, :message_processor)
+      assert Client.get_process_pid(root, :message_processor) == nil
+
+      inbound = :erlang.term_to_binary(["j", "r", "test:fallback", "event", %{"data" => <<255>>}])
+      assert {:noreply, _} = Socket.handle_info({:receive_binary, inbound, self()}, state)
+      assert_receive %Message{topic: "test:fallback", payload: %{"data" => <<255>>}}
+
+      message = Message.push("test:fallback", "event", %{"data" => <<255>>})
+      cached = %{state | message_processor: stale}
+      assert {:reply, ^message, next} = Socket.handle_call({:push_message, message}, nil, cached)
+      assert next.message_processor == nil
+      assert_receive {:send, {:binary, sent}}
+
+      assert [nil, _, "test:fallback", "event", %{"data" => <<255>>}] =
+               :erlang.binary_to_term(sent, [:safe])
+    after
+      :sys.resume(partition)
+    end
+  end
+
+  test "a known-dead cached processor is refreshed before admission" do
+    root = start_client([])
+    processor = Client.get_process_pid(root, :message_processor)
+    stale = spawn(fn -> :ok end)
+    monitor = Process.monitor(stale)
+    assert_receive {:DOWN, ^monitor, :process, ^stale, _reason}
+    message = Message.push("test:refresh", "event", %{})
+
+    state = %Socket{
+      sup_pid: root,
+      status: :connected,
+      transport_pid: self(),
+      message_processor: stale
+    }
+
+    call_ref = make_ref()
+
+    assert {:noreply, queued} =
+             Socket.handle_call({:push_message, message}, {self(), call_ref}, state)
+
+    assert queued.message_processor == processor
+    assert [{ref, ^message}] = queued.to_send_r
+    assert_receive {:encode_result, ^ref, {:ok, frame}}
+    assert {:noreply, drained} = Socket.handle_info({:encode_result, ref, {:ok, frame}}, queued)
+    assert_receive {:send, ^frame}
+    assert_receive {^call_ref, ^message}
+    assert drained.to_send_count == 0
+  end
+
+  test "an admission failure is returned without retrying through a replacement or direct codec" do
+    root = start_client([])
+    owner = self()
+
+    processor =
+      spawn(fn ->
+        receive do
+          {:"$gen_call", _from, {:enqueue, :encode, _message, _caller, ref}} ->
+            send(owner, {:admission_observed, ref})
+        end
+      end)
+
+    message = Message.push("test:ambiguous", "event", %{})
+
+    state = %Socket{
+      sup_pid: root,
+      status: :connected,
+      transport_pid: self(),
+      message_processor: processor
+    }
+
+    assert {:reply, {:error, :processor_unavailable}, _} =
+             Socket.handle_call({:push_message, message}, nil, state)
+
+    assert_receive {:admission_observed, _ref}
+    refute_receive {:send, _frame}, 50
+    refute_received {:client_encoded, %Message{topic: "test:ambiguous"}}
   end
 
   test "stale transport and encoding completions cannot affect a later connection" do
