@@ -161,11 +161,44 @@ Phoenix.SocketClient.reconfigure(socket, params: %{"token" => "new-token"})
 | `:reconnect?` | `boolean()` | `true` | Enable automatic reconnection; `:reconnect` is also supported and takes precedence if both are supplied. |
 | `:auto_connect` | `boolean()` | `true` | Connect automatically on startup |
 | `:json_library` | `module()` | `JSON` | JSON encoder/decoder module |
+| `:codec` | `module()` | `Phoenix.SocketClient.Codec.JSON` | Connection-wide message codec |
+| `:codec_opts` | `keyword()` | `[]` | Options passed to the codec |
 | `:vsn` | `String.t()` | `"2.0.0"` | Phoenix Channels protocol version |
 | `:topic_channel_map` | `map()` | `%_` | A map from a topic string to a channel module. |
 | `:join_channels` | `list()` | `[]` | A list of channels to automatically join on connect. |
 | `:default_channel_module` | `module()` | `Phoenix.SocketClient.Channel.EchoRoom` | The default channel module to use. |
 | `:default_channel_params` | `map()` | `%_` | The default parameters to use for channels. |
+
+### Custom Message Codecs
+
+A codec implements `Phoenix.SocketClient.Codec` with `encode/2` and `decode/2`.
+Encoding returns `{:ok, {:text, bytes}}` or `{:ok, {:binary, bytes}}`. Decoding
+receives the same opcode and byte tuple and returns `{:ok, %Phoenix.SocketClient.Message{}}`.
+Either callback may return `{:error, reason}`. `codec_opts` are merged with the
+configured `serializer` and `json_library` options before callback invocation.
+
+```elixir
+Phoenix.SocketClient.start_link(
+  url: "ws://localhost:4000/private/socket/websocket",
+  vsn: "3.0.0",
+  codec: MyApp.SocketCodec,
+  codec_opts: [max_message_bytes: 655_360]
+)
+```
+
+Select a matching server serializer and transport version before connecting.
+The selected codec handles join, heartbeat, push, replies and server events in
+both processor modes and the direct fallback path. Binary output uses the
+WebSocket binary opcode, including arbitrary non-UTF-8 bytes.
+
+`Channel.push/4` returns encoding and queue errors as `{:error, reason}`.
+`Channel.push_async/3` returns `:ok` after casting and sends one
+`{:socket_client_push_error, channel_pid, event, reason}` notification to its
+invoking process if encoding or queue admission fails. Async success still
+requires the application's existing acknowledgement protocol. A decode error
+closes the affected connection and is visible in `connection_info/1` as
+`:protocol_error`. Disconnect clears pending encodes so their late results
+cannot send messages through a subsequent connection.
 
 ### Connection Attempt Results
 

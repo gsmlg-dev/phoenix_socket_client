@@ -29,7 +29,10 @@ defmodule Phoenix.SocketClient.Socket do
           hibernation_enabled: boolean(),
           heartbeat_timer: reference() | nil,
           initial_channels_joined: boolean(),
-          pending_decodes: %{reference() => {pid() | atom(), String.t()}}
+          codec: module() | nil,
+          codec_opts: keyword(),
+          pending_pushes: %{reference() => GenServer.from()},
+          pending_decodes: %{reference() => {pid() | atom(), Phoenix.SocketClient.Codec.frame()}}
         }
 
   defstruct sup_pid: nil,
@@ -48,6 +51,9 @@ defmodule Phoenix.SocketClient.Socket do
             hibernation_enabled: true,
             heartbeat_timer: nil,
             initial_channels_joined: false,
+            codec: nil,
+            codec_opts: [],
+            pending_pushes: %{},
             pending_decodes: %{}
 
   @doc false
@@ -86,10 +92,13 @@ defmodule Phoenix.SocketClient.Socket do
     :timer.send_interval(30_000, :cleanup)
 
     current_time = System.monotonic_time(:millisecond)
+    {codec, codec_opts} = Phoenix.SocketClient.Codec.configuration(Map.to_list(opts))
 
     {:ok,
      %__MODULE__{
        sup_pid: sup_pid,
+       codec: codec,
+       codec_opts: codec_opts,
        message_processor: message_processor,
        max_pending_messages: max_pending,
        hibernation_enabled: hibernation_enabled,
@@ -286,24 +295,32 @@ defmodule Phoenix.SocketClient.Socket do
   def handle_info({:disconnected, _reason, _transport_pid}, state), do: {:noreply, state}
 
   @impl true
-  @spec handle_info({:receive, String.t()}, t()) :: {:noreply, t()}
-  def handle_info({:receive, message}, %{sup_pid: _sup_pid} = state) do
-    new_state = transport_receive(message, state)
-    {:noreply, new_state}
+  def handle_info({:receive, message, transport_pid}, %{transport_pid: transport_pid} = state) do
+    {:noreply, transport_receive({:text, message}, state)}
+  end
+
+  def handle_info(
+        {:receive_binary, message, transport_pid},
+        %{transport_pid: transport_pid} = state
+      ) do
+    {:noreply, transport_receive({:binary, message}, state)}
+  end
+
+  def handle_info({tag, _message, _transport_pid}, state) when tag in [:receive, :receive_binary],
+    do: {:noreply, state}
+
+  # Keep the legacy custom transport message interface.
+  def handle_info({:receive, message}, state) do
+    {:noreply, transport_receive({:text, message}, state)}
+  end
+
+  def handle_info({:receive_binary, message}, state) do
+    {:noreply, transport_receive({:binary, message}, state)}
   end
 
   @impl true
   @spec handle_info(:flush, t()) :: {:noreply, t()}
-  def handle_info(:flush, %__MODULE__{sup_pid: _sup_pid} = state) do
-    to_send = state.to_send_r || []
-
-    state =
-      Enum.reduce(to_send, state, fn msg, acc_state ->
-        transport_send(msg, acc_state)
-      end)
-
-    {:noreply, %{state | to_send_r: [], to_send_count: 0}}
-  end
+  def handle_info(:flush, state), do: {:noreply, state}
 
   @spec handle_info(:heartbeat, t()) :: {:noreply, t()}
   def handle_info(:heartbeat, %{sup_pid: sup_pid, status: :connected} = state) do
@@ -359,30 +376,32 @@ defmodule Phoenix.SocketClient.Socket do
 
   def handle_info({:closed, _reason, _transport_pid}, state), do: {:noreply, state}
 
-  @impl true
-  @spec handle_info({:encode_result, reference(), {:ok, String.t()}}, t()) :: {:noreply, t()}
-  def handle_info({:encode_result, ref, {:ok, encoded_message}}, state) do
-    # Find the original message and send it
-    case Enum.find(state.to_send_r, fn {pending_ref, _} -> pending_ref == ref end) do
-      {^ref, _original_message} ->
-        # Send the encoded message to transport
-        if state.transport_pid do
-          send(state.transport_pid, {:send, encoded_message})
+  def handle_info({:encode_result, ref, result}, state) do
+    case List.keytake(state.to_send_r, ref, 0) do
+      {{^ref, message}, remaining} ->
+        {from, pending_pushes} = Map.pop(state.pending_pushes, ref)
+
+        case result do
+          {:ok, frame} ->
+            send_frame(state.transport_pid, frame)
+            if from, do: GenServer.reply(from, message)
+
+          {:error, reason} ->
+            if from, do: GenServer.reply(from, {:error, reason})
+            codec_error(:encode, reason)
         end
 
-        # Remove from pending list
-        new_to_send = Enum.reject(state.to_send_r, fn {pending_ref, _} -> pending_ref == ref end)
-        {:noreply, %{state | to_send_r: new_to_send, to_send_count: state.to_send_count - 1}}
+        {:noreply,
+         %{
+           state
+           | to_send_r: remaining,
+             to_send_count: length(remaining),
+             pending_pushes: pending_pushes
+         }}
 
-      _ ->
+      nil ->
         {:noreply, state}
     end
-  end
-
-  def handle_info({:encode_result, ref, {:error, _reason}}, state) do
-    # Remove failed encoding from pending list
-    new_to_send = Enum.reject(state.to_send_r, fn {pending_ref, _} -> pending_ref == ref end)
-    {:noreply, %{state | to_send_r: new_to_send, to_send_count: state.to_send_count - 1}}
   end
 
   @impl true
@@ -408,10 +427,13 @@ defmodule Phoenix.SocketClient.Socket do
     end
   end
 
-  def handle_info({:decode_result, ref, {:error, _reason}}, state) do
-    # Clean up failed decode
-    new_state = %{state | pending_decodes: Map.delete(state.pending_decodes, ref)}
-    {:noreply, new_state}
+  def handle_info({:decode_result, ref, {:error, reason}}, state) do
+    if Map.has_key?(state.pending_decodes, ref) do
+      codec_error(:decode, reason)
+      {:noreply, close({:protocol_error, :decode}, state, false)}
+    else
+      {:noreply, state}
+    end
   end
 
   @impl true
@@ -544,121 +566,134 @@ defmodule Phoenix.SocketClient.Socket do
 
   @impl true
   @spec handle_call({:push_message, Message.t()}, GenServer.from(), t()) ::
-          {:reply, Message.t() | {:error, :not_connected | :queue_full}, t()}
-  def handle_call({:push_message, message}, _from, state) do
-    if state.transport_pid && state.message_processor do
-      # Check queue size to prevent memory leaks
-      if state.to_send_count >= state.max_pending_messages do
-        Telemetry.execute(
-          [:phoenix_socket_client, :socket, :backpressure],
-          %{
-            pending_messages: state.to_send_count,
-            max_pending: state.max_pending_messages
-          },
-          %{}
-        )
+          {:reply, Message.t() | {:error, term()}, t()} | {:noreply, t()}
+  def handle_call({:push_message, message}, from, state) do
+    case enqueue_encode(message, state) do
+      {:ok, ref, state} ->
+        {:noreply, %{state | pending_pushes: Map.put(state.pending_pushes, ref, from)}}
 
-        {:reply, {:error, :queue_full}, state}
-      else
-        # Encode message asynchronously
-        ref = make_ref()
+      {:sent, state} ->
+        {:reply, message, state}
 
-        Phoenix.SocketClient.MessageProcessor.encode(
-          state.message_processor,
-          message,
-          self(),
-          ref
-        )
-
-        # Store the message for sending once encoded
-        new_state = %{
-          state
-          | to_send_r: [{ref, message} | state.to_send_r],
-            to_send_count: state.to_send_count + 1
-        }
-
-        {:reply, message, new_state}
-      end
-    else
-      {:reply, {:error, :not_connected}, state}
+      {:error, reason, state} ->
+        {:reply, {:error, reason}, state}
     end
   end
 
-  defp transport_receive(message, %{sup_pid: sup_pid} = state) do
-    # Get message processor for async decoding
+  defp transport_receive(frame, %{sup_pid: sup_pid} = state) do
     message_processor = get_process_pid(sup_pid, :message_processor)
 
     if message_processor do
-      # Decode message asynchronously
       ref = make_ref()
-      Phoenix.SocketClient.MessageProcessor.decode(message_processor, message, self(), ref)
 
-      # Store the pending decode operation in state
-      %{state | pending_decodes: Map.put(state.pending_decodes, ref, {sup_pid, message})}
+      case Phoenix.SocketClient.MessageProcessor.decode(message_processor, frame, self(), ref) do
+        :ok ->
+          %{state | pending_decodes: Map.put(state.pending_decodes, ref, {sup_pid, frame})}
+
+        {:error, reason} ->
+          codec_error(:decode, reason)
+          close({:protocol_error, :decode}, state, false)
+      end
     else
-      # Fallback to synchronous decoding
-      fallback_decode_and_route(message, sup_pid)
-      state
-    end
-  end
+      socket_state = Phoenix.SocketClient.get_state(sup_pid)
+      {codec, opts} = codec_configuration(state)
 
-  defp fallback_decode_and_route(message, sup_pid) do
-    socket_state = Phoenix.SocketClient.get_state(sup_pid)
-    serializer = Phoenix.SocketClient.Message.serializer(socket_state.vsn)
-    json_library = socket_state.json_library || JSON
-    decoded = Message.decode!(serializer, message, json_library)
+      case Phoenix.SocketClient.Codec.decode(codec, frame, opts) do
+        {:ok, decoded} ->
+          case Registry.lookup(socket_state.registry_name, decoded.topic) do
+            [{pid, _}] -> send(pid, decoded)
+            [] -> :noop
+          end
 
-    case Registry.lookup(socket_state.registry_name, decoded.topic) do
-      [{pid, _}] -> send(pid, decoded)
-      [] -> :noop
-    end
-  end
-
-  defp transport_send(message, %{sup_pid: sup_pid} = state) do
-    transport_pid = state.transport_pid
-
-    if transport_pid && state.message_processor do
-      # Check queue size to prevent memory leaks
-      if state.to_send_count >= state.max_pending_messages do
-        Telemetry.execute(
-          [:phoenix_socket_client, :socket, :backpressure],
-          %{
-            pending_messages: state.to_send_count,
-            max_pending: state.max_pending_messages
-          },
-          %{}
-        )
-
-        state
-      else
-        # Encode message asynchronously
-        ref = make_ref()
-
-        Phoenix.SocketClient.MessageProcessor.encode(
-          state.message_processor,
-          message,
-          self(),
-          ref
-        )
-
-        # Store for sending once encoded
-        %{
           state
-          | to_send_r: [{ref, message} | state.to_send_r],
-            to_send_count: state.to_send_count + 1
-        }
-      end
-    else
-      # Fallback to synchronous encoding
-      if transport_pid do
-        socket_state = Phoenix.SocketClient.get_state(sup_pid)
-        serializer = Phoenix.SocketClient.Message.serializer(socket_state.vsn)
-        json_library = socket_state.json_library || JSON
-        send(transport_pid, {:send, Message.encode!(serializer, message, json_library)})
-      end
 
-      state
+        {:error, reason} ->
+          codec_error(:decode, reason)
+          close({:protocol_error, :decode}, state, false)
+      end
     end
+  end
+
+  defp transport_send(message, state) do
+    case enqueue_encode(message, state) do
+      {:ok, _ref, state} ->
+        state
+
+      {:sent, state} ->
+        state
+
+      {:error, reason, state} ->
+        codec_error(:encode, reason)
+        state
+    end
+  end
+
+  defp enqueue_encode(_message, %{transport_pid: nil} = state),
+    do: {:error, :not_connected, state}
+
+  defp enqueue_encode(_message, %{to_send_count: count, max_pending_messages: max} = state)
+       when count >= max,
+       do: {:error, :queue_full, state}
+
+  defp enqueue_encode(message, %{message_processor: processor} = state) when is_pid(processor) do
+    ref = make_ref()
+
+    case Phoenix.SocketClient.MessageProcessor.encode(processor, message, self(), ref) do
+      :ok ->
+        {:ok, ref,
+         %{
+           state
+           | to_send_r: [{ref, message} | state.to_send_r],
+             to_send_count: state.to_send_count + 1
+         }}
+
+      {:error, reason} ->
+        {:error, reason, state}
+    end
+  end
+
+  defp enqueue_encode(message, state) do
+    {codec, opts} = codec_configuration(state)
+
+    case Phoenix.SocketClient.Codec.encode(codec, message, opts) do
+      {:ok, frame} ->
+        send_frame(state.transport_pid, frame)
+        {:sent, state}
+
+      {:error, reason} ->
+        {:error, reason, state}
+    end
+  end
+
+  defp codec_configuration(%{codec: nil, sup_pid: sup_pid}) do
+    socket_state = Phoenix.SocketClient.get_state(sup_pid)
+
+    Phoenix.SocketClient.Codec.configuration(
+      codec: socket_state.codec,
+      codec_opts: socket_state.codec_opts,
+      serializer: socket_state.serializer,
+      json_library: socket_state.json_library
+    )
+  end
+
+  defp codec_configuration(state), do: {state.codec, state.codec_opts}
+
+  # Preserve text transport consumers while carrying explicit binary frames.
+  defp send_frame(pid, payload) when is_pid(pid) and is_binary(payload),
+    do: send(pid, {:send, payload})
+
+  defp send_frame(pid, {:text, payload}) when is_pid(pid), do: send(pid, {:send, payload})
+
+  defp send_frame(pid, {:binary, _payload} = frame) when is_pid(pid),
+    do: send(pid, {:send, frame})
+
+  defp send_frame(_pid, _frame), do: :ok
+
+  defp codec_error(operation, reason) do
+    Telemetry.execute([:phoenix_socket_client, :codec, :error], %{count: 1}, %{
+      operation: operation,
+      error: reason
+    })
   end
 
   defp rejoin_channels(sup_pid) do
@@ -715,9 +750,17 @@ defmodule Phoenix.SocketClient.Socket do
 
     close_transport(socket_state, state)
 
+    Enum.each(state.pending_pushes, fn {_ref, from} ->
+      GenServer.reply(from, {:error, :disconnected})
+    end)
+
     state = %__MODULE__{
       state
-      | status: :disconnected,
+      | to_send_r: [],
+        to_send_count: 0,
+        pending_pushes: %{},
+        pending_decodes: %{},
+        status: :disconnected,
         last_error: connection_error(reason),
         heartbeat_timer: nil,
         transport_pid: nil,

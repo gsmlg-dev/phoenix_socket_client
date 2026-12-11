@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0] - 2026-12-11
+
+### Added
+- Add per-connection `:codec` and `:codec_opts` for text and binary WebSocket
+  messages. The default JSON codec honors the existing serializer and JSON
+  library settings (#114).
+- Return encoding and queue errors from synchronous pushes and notify the
+  initiating process when an asynchronous push fails.
+
+### Fixed
+- Discard late frames and encoding results from a retired connection.
+
 ## [0.9.2] - 2026-11-27
 
 ### Fixed

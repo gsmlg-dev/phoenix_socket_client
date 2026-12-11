@@ -230,6 +230,8 @@ defmodule Phoenix.SocketClient.Agent do
   defp init_state(opts) do
     defaults = %{
       json_library: JSON,
+      codec: Phoenix.SocketClient.Codec.JSON,
+      codec_opts: [],
       reconnect: true,
       auto_connect: true,
       vsn: "2.0.0",
@@ -300,6 +302,8 @@ defmodule Phoenix.SocketClient.Agent do
     %State{
       url: base_url,
       json_library: config.json_library,
+      codec: config.codec,
+      codec_opts: config.codec_opts,
       params: config.params,
       vsn: config.vsn,
       auto_connect: config.auto_connect,

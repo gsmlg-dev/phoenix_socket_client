@@ -283,7 +283,7 @@ defmodule Phoenix.SocketClient do
   Pushes a message through the socket.
   """
   @spec push(pid | atom, Phoenix.SocketClient.Message.t()) ::
-          Phoenix.SocketClient.Message.t() | no_return()
+          Phoenix.SocketClient.Message.t() | {:error, term()} | no_return()
   def push(sup_pid, message) do
     case get_process_pid(sup_pid, :socket) do
       nil ->

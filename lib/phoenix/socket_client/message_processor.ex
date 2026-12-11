@@ -2,13 +2,13 @@ defmodule Phoenix.SocketClient.MessageProcessor do
   @moduledoc """
   High-performance asynchronous message processor for Phoenix Socket Client.
 
-  This module provides efficient, non-blocking JSON encoding/decoding
+  This module provides efficient, non-blocking message encoding/decoding
   operations with message batching, backpressure, and memory management
   for high-throughput scenarios.
 
   ## Features
 
-  - Synchronous mode (default) for direct JSON encoding/decoding
+  - Synchronous mode (default) for direct codec encoding/decoding
   - Asynchronous mode with message batching for high-throughput scenarios
   - Bounded queues with backpressure (async mode)
   - Comprehensive monitoring and telemetry
@@ -16,9 +16,8 @@ defmodule Phoenix.SocketClient.MessageProcessor do
   ## Sync Mode (Default)
 
   By default, `:sync_mode` is `true`. In this mode, `encode/4` and `decode/4`
-  call `JSON.encode!/1` and `JSON.decode!/1` directly without going through
-  the worker pool, batching, or binary pooling. This is the recommended mode
-  for most use cases since JSON encoding/decoding takes microseconds.
+  call the configured codec directly without going through the worker pool,
+  batching, or binary pooling.
 
   ## Async Mode
 
@@ -36,6 +35,7 @@ defmodule Phoenix.SocketClient.MessageProcessor do
   use GenServer
   use Phoenix.SocketClient.Privacy
 
+  alias Phoenix.SocketClient.Codec
   alias Phoenix.SocketClient.Message
   alias Phoenix.SocketClient.Telemetry
 
@@ -45,6 +45,8 @@ defmodule Phoenix.SocketClient.MessageProcessor do
   @default_concurrency 8
 
   defstruct [
+    :codec,
+    :codec_opts,
     :serializer,
     :json_library,
     :registry_name,
@@ -65,7 +67,9 @@ defmodule Phoenix.SocketClient.MessageProcessor do
   Starts the message processor with the given options.
 
   ## Options
-    * `:serializer` - Message serializer module (required)
+    * `:codec` - Connection-wide codec (defaults to `Codec.JSON`)
+    * `:codec_opts` - Keyword options passed to the codec
+    * `:serializer` - JSON message serializer (defaults to `Message.V2`)
     * `:json_library` - JSON library module (defaults to `JSON`)
     * `:registry_name` - Registry name for channel lookup
     * `:sync_mode` - When true (default), encode/decode synchronously without worker pool
@@ -91,7 +95,7 @@ defmodule Phoenix.SocketClient.MessageProcessor do
   """
   @spec encode(pid(), Message.t(), pid(), reference()) :: :ok | {:error, term()}
   def encode(processor, message, caller \\ self(), ref \\ make_ref()) do
-    GenServer.call(processor, {:enqueue, :encode, message, caller, ref}, 1000)
+    enqueue(processor, :encode, message, caller, ref)
   end
 
   @doc """
@@ -103,9 +107,18 @@ defmodule Phoenix.SocketClient.MessageProcessor do
   Returns `:ok` on success. The decoded result is sent as
   `{:decode_result, ref, {:ok, decoded}}` to the caller process.
   """
-  @spec decode(pid(), String.t(), pid(), reference()) :: :ok | {:error, term()}
+  @spec decode(pid(), Codec.frame() | binary(), pid(), reference()) :: :ok | {:error, term()}
   def decode(processor, raw_message, caller \\ self(), ref \\ make_ref()) do
-    GenServer.call(processor, {:enqueue, :decode, raw_message, caller, ref}, 1000)
+    enqueue(processor, :decode, raw_message, caller, ref)
+  end
+
+  defp enqueue(processor, operation, message, caller, ref) do
+    GenServer.call(processor, {:enqueue, operation, message, caller, ref}, 1_000)
+  catch
+    # The socket accepts results only for refs whose admission returned :ok.
+    # A late result after this timeout cannot reach the transport.
+    :exit, {:timeout, _call} -> {:error, :processor_timeout}
+    :exit, _reason -> {:error, :processor_unavailable}
   end
 
   @doc """
@@ -128,7 +141,8 @@ defmodule Phoenix.SocketClient.MessageProcessor do
 
     opts = if Keyword.keyword?(opts), do: opts, else: Enum.into(opts, [])
 
-    serializer = Keyword.fetch!(opts, :serializer)
+    {codec, codec_opts} = Codec.configuration(opts)
+    serializer = Keyword.get(opts, :serializer, Message.V2)
     json_library = Keyword.get(opts, :json_library, JSON)
     registry_name = Keyword.get(opts, :registry_name)
     sync_mode = Keyword.get(opts, :sync_mode, true)
@@ -137,6 +151,8 @@ defmodule Phoenix.SocketClient.MessageProcessor do
       if sync_mode do
         # Sync mode: no worker pool, no binary pool, no route cache
         %__MODULE__{
+          codec: codec,
+          codec_opts: codec_opts,
           serializer: serializer,
           json_library: json_library,
           registry_name: registry_name,
@@ -158,9 +174,11 @@ defmodule Phoenix.SocketClient.MessageProcessor do
         {:ok, binary_pool_pid} = Phoenix.SocketClient.BinaryPool.start_link(binary_pool_opts)
 
         {:ok, worker_sup} =
-          start_worker_supervisor(concurrency, serializer, json_library, binary_pool_pid)
+          start_worker_supervisor(concurrency, codec, codec_opts, binary_pool_pid)
 
         %__MODULE__{
+          codec: codec,
+          codec_opts: codec_opts,
           serializer: serializer,
           json_library: json_library,
           registry_name: registry_name,
@@ -187,20 +205,10 @@ defmodule Phoenix.SocketClient.MessageProcessor do
     result =
       case operation do
         :encode ->
-          try do
-            encoded = Message.encode!(state.serializer, data, state.json_library)
-            {:ok, encoded}
-          catch
-            kind, reason -> {:error, {kind, reason}}
-          end
+          processor_result(state.codec, Codec.encode(state.codec, data, state.codec_opts))
 
         :decode ->
-          try do
-            decoded = Message.decode!(state.serializer, data, state.json_library)
-            {:ok, decoded}
-          catch
-            kind, reason -> {:error, {kind, reason}}
-          end
+          Codec.decode(state.codec, normalize_frame(data), state.codec_opts)
       end
 
     result_tag = if operation == :encode, do: :encode_result, else: :decode_result
@@ -363,14 +371,14 @@ defmodule Phoenix.SocketClient.MessageProcessor do
   # The correct approach would be to use GenServer workers under the supervisor,
   # each handling {:encode_batch, ...} and {:decode_batch, ...} via handle_info/2.
   # This is a larger refactor and is deferred for now.
-  defp start_worker_supervisor(concurrency, serializer, json_library, binary_pool_pid) do
+  defp start_worker_supervisor(concurrency, codec, codec_opts, binary_pool_pid) do
     children =
       for i <- 1..concurrency do
         Supervisor.child_spec(
           {Task,
            fn ->
              Phoenix.SocketClient.Privacy.run(fn ->
-               worker_loop(i, serializer, json_library, binary_pool_pid)
+               worker_loop(i, codec, codec_opts, binary_pool_pid)
              end)
            end},
           id: i
@@ -380,48 +388,48 @@ defmodule Phoenix.SocketClient.MessageProcessor do
     Supervisor.start_link(children, strategy: :one_for_one, max_restarts: 10, max_seconds: 60)
   end
 
-  defp worker_loop(worker_id, serializer, json_library, binary_pool_pid) do
+  defp worker_loop(worker_id, codec, codec_opts, binary_pool_pid) do
     receive do
       {:encode_batch, batch, from} ->
-        results = process_encode_batch_sync(batch, serializer, json_library, binary_pool_pid)
+        results = process_encode_batch_sync(batch, codec, codec_opts, binary_pool_pid)
         send(from, {:worker_result, :encode, results})
-        worker_loop(worker_id, serializer, json_library, binary_pool_pid)
+        worker_loop(worker_id, codec, codec_opts, binary_pool_pid)
 
       {:decode_batch, batch, from} ->
-        results = process_decode_batch_sync(batch, serializer, json_library, binary_pool_pid)
+        results = process_decode_batch_sync(batch, codec, codec_opts, binary_pool_pid)
         send(from, {:worker_result, :decode, results})
-        worker_loop(worker_id, serializer, json_library, binary_pool_pid)
+        worker_loop(worker_id, codec, codec_opts, binary_pool_pid)
     end
   end
 
-  defp process_encode_batch_sync(batch, serializer, json_library, binary_pool_pid) do
+  defp process_encode_batch_sync(batch, codec, codec_opts, binary_pool_pid) do
     Enum.map(batch, fn {_op, message, _caller, ref} ->
-      try do
-        # Encode the message
-        result = Message.encode!(serializer, message, json_library)
+      result =
+        case Codec.encode(codec, message, codec_opts) do
+          {:ok, {opcode, payload}} ->
+            pooled = Phoenix.SocketClient.BinaryPool.get_or_pool(binary_pool_pid, payload)
+            processor_result(codec, {:ok, {opcode, pooled}})
 
-        # Try to get from binary pool or store it
-        pooled_result = Phoenix.SocketClient.BinaryPool.get_or_pool(binary_pool_pid, result)
+          error ->
+            error
+        end
 
-        {ref, {:ok, pooled_result}}
-      catch
-        kind, reason ->
-          {ref, {:error, {kind, reason}}}
-      end
+      {ref, result}
     end)
   end
 
-  defp process_decode_batch_sync(batch, serializer, json_library, _binary_pool_pid) do
-    Enum.map(batch, fn {_op, raw_message, _caller, ref} ->
-      try do
-        result = Message.decode!(serializer, raw_message, json_library)
-        {ref, {:ok, result}}
-      catch
-        kind, reason ->
-          {ref, {:error, {kind, reason}}}
-      end
+  defp process_decode_batch_sync(batch, codec, codec_opts, _binary_pool_pid) do
+    Enum.map(batch, fn {_op, frame, _caller, ref} ->
+      {ref, Codec.decode(codec, normalize_frame(frame), codec_opts)}
     end)
   end
+
+  # Existing users of MessageProcessor.encode/4 receive the JSON binary directly.
+  defp processor_result(Codec.JSON, {:ok, {:text, json}}), do: {:ok, json}
+  defp processor_result(_codec, result), do: result
+
+  defp normalize_frame(payload) when is_binary(payload), do: {:text, payload}
+  defp normalize_frame(frame), do: frame
 
   defp process_batch_async(operation, batch, state) do
     # Find available worker

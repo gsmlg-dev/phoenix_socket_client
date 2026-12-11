@@ -330,7 +330,7 @@ defmodule Phoenix.SocketClient.PrivacyTest do
       {HTTP.WebSocket, original.socket, %HTTP.WebSocket.Event.Message{data: @sentinel}}
     )
 
-    assert_receive {:receive, @sentinel}
+    assert_receive {:receive, @sentinel, ^adapter}
 
     event = [:phoenix, :socket_client, :error]
     attach([event])

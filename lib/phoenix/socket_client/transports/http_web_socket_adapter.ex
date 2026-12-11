@@ -153,8 +153,8 @@ defmodule Phoenix.SocketClient.Transports.HTTPWebSocketAdapter do
       {message_type, payload, message_size} = normalize_received_data(data)
 
       case message_type do
-        :text -> send(state.sender, {:receive, payload})
-        :binary -> send(state.sender, {:receive_binary, payload})
+        :text -> send(state.sender, {:receive, payload, self()})
+        :binary -> send(state.sender, {:receive_binary, payload, self()})
         :unknown -> emit_unknown_message(state, payload)
       end
 
@@ -258,7 +258,7 @@ defmodule Phoenix.SocketClient.Transports.HTTPWebSocketAdapter do
   defp send_socket_message(_message, %{socket: nil} = state), do: {:noreply, state}
 
   defp send_socket_message(message, %{socket: socket} = state) do
-    outbound = maybe_compress_message(message, state.compression_enabled)
+    outbound = outbound_message(message, state.compression_enabled)
 
     case WebSocket.send(socket, outbound) do
       :ok ->
@@ -281,6 +281,13 @@ defmodule Phoenix.SocketClient.Transports.HTTPWebSocketAdapter do
         {:noreply, %{state | last_error: reason}}
     end
   end
+
+  defp outbound_message({:binary, payload}, _compression), do: WebSocket.array_buffer(payload)
+
+  defp outbound_message({:text, payload}, compression),
+    do: maybe_compress_message(payload, compression)
+
+  defp outbound_message(payload, compression), do: maybe_compress_message(payload, compression)
 
   defp maybe_compress_message(message, true)
        when is_binary(message) and byte_size(message) > 1024 do

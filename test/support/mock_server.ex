@@ -102,6 +102,14 @@ defmodule Phoenix.SocketClientTest.Endpoint do
     websocket: [check_origin: false, timeout: 500, connect_info: [:x_headers]]
   )
 
+  socket("/ws/binary", Phoenix.SocketClientTest.AdminSocket,
+    websocket: [
+      check_origin: false,
+      serializer: [{Phoenix.SocketClientTest.BinarySerializer, "~> 3.0.0"}],
+      connect_info: [:x_headers]
+    ]
+  )
+
   # Add this plug to handle basic HTTP requests
   plug(Plug.RequestId)
   plug(Plug.Telemetry, event_prefix: [:phoenix, :endpoint])
@@ -226,6 +234,8 @@ defmodule Phoenix.SocketClientTest.RoomChannel do
   def handle_in("ping", _message, socket) do
     {:reply, {:ok, %{ping: "pong"}}, socket}
   end
+
+  def handle_in("stop", _message, socket), do: {:stop, :normal, socket}
 
   def handle_in("boom", _message, _socket) do
     raise "boom"

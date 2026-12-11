@@ -40,16 +40,20 @@ defmodule Phoenix.SocketClient.Channel.Helpers do
     caller = Phoenix.SocketClient.Agent.get_or_set_channel_caller(state_pid, topic, elem(from, 0))
     message = Message.join(topic, params)
 
-    push = Phoenix.SocketClient.push(sup_pid, message)
+    case Phoenix.SocketClient.push(sup_pid, message) do
+      %Message{} = push ->
+        {:noreply,
+         %State{
+           state
+           | join_ref: push.ref,
+             caller: caller,
+             pushes: [{from, push} | state.pushes],
+             join_start_time: System.monotonic_time()
+         }}
 
-    {:noreply,
-     %State{
-       state
-       | join_ref: push.ref,
-         caller: caller,
-         pushes: [{from, push} | state.pushes],
-         join_start_time: System.monotonic_time()
-     }}
+      {:error, _reason} = error ->
+        {:reply, error, state}
+    end
   end
 
   @doc """
@@ -81,9 +85,14 @@ defmodule Phoenix.SocketClient.Channel.Helpers do
       join_ref: state.join_ref
     }
 
-    push = Phoenix.SocketClient.push(sup_pid, message)
-    Telemetry.message_sent(self(), topic, event, payload)
-    {:noreply, %State{state | pushes: [{from, push} | state.pushes]}}
+    case Phoenix.SocketClient.push(sup_pid, message) do
+      %Message{} = push ->
+        Telemetry.message_sent(self(), topic, event, payload)
+        {:noreply, %State{state | pushes: [{from, push} | state.pushes]}}
+
+      {:error, _reason} = error ->
+        {:reply, error, state}
+    end
   end
 
   @doc """
@@ -96,8 +105,12 @@ defmodule Phoenix.SocketClient.Channel.Helpers do
   @doc """
   Handles the {:push, event, payload} cast.
   """
+  def handle_push_cast({event, payload}, state) do
+    handle_push_cast({event, payload, state.caller}, state)
+  end
+
   def handle_push_cast(
-        {event, payload},
+        {event, payload, caller},
         %{sup_pid: sup_pid, topic: topic} = state
       ) do
     message = %Message{
@@ -109,8 +122,17 @@ defmodule Phoenix.SocketClient.Channel.Helpers do
       join_ref: state.join_ref
     }
 
-    Phoenix.SocketClient.push(sup_pid, message)
-    Telemetry.message_sent(self(), topic, event, payload)
+    case Phoenix.SocketClient.push(sup_pid, message) do
+      %Message{} ->
+        Telemetry.message_sent(self(), topic, event, payload)
+
+      {:error, reason} when is_pid(caller) ->
+        send(caller, {:socket_client_push_error, self(), event, reason})
+
+      {:error, reason} ->
+        Telemetry.error(%{event: :push_failed, error: reason})
+    end
+
     {:noreply, state}
   end
 

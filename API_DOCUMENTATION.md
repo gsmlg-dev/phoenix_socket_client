@@ -23,7 +23,7 @@ Add `phoenix_socket_client` to your dependencies in `mix.exs`:
 ```elixir
 def deps do
   [
-    {:phoenix_socket_client, "~> 0.7.0"}
+    {:phoenix_socket_client, "~> 0.10.0"}
   ]
 end
 ```
@@ -95,6 +95,8 @@ Starts the socket client supervisor.
 - `:reconnect` - Auto-reconnect on disconnect (default: `true`)
 - `:reconnect_interval` - Reconnect delay in ms (default: `60000`)
 - `:vsn` - Phoenix protocol version (default: `"2.0.0"`)
+- `:codec` - Connection-wide message codec. Defaults to `Phoenix.SocketClient.Codec.JSON`.
+- `:codec_opts` - Keyword options passed to the codec. Custom codecs can send and receive text or binary WebSocket frames.
 - `:name` - Process name for registration
 - `:registry_name` - Registry name for internal processes
 

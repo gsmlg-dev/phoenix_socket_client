@@ -72,6 +72,9 @@ defmodule Phoenix.SocketClient.Channel do
       def handle_cast({:push, event, payload}, state),
         do: Helpers.handle_push_cast({event, payload}, state)
 
+      def handle_cast({:push, event, payload, caller}, state),
+        do: Helpers.handle_push_cast({event, payload, caller}, state)
+
       @impl true
       def handle_info(%Message{event: "phx_reply"} = msg, state),
         do:
@@ -171,11 +174,14 @@ defmodule Phoenix.SocketClient.Channel do
   end
 
   @doc """
-  Push a message to the server and do not wait for a response
+  Push a message to the server and do not wait for a response.
+
+  Encoding and queue failures send
+  `{:socket_client_push_error, channel_pid, event, reason}` to the invoking process.
   """
   @spec push_async(pid, binary, map) :: :ok
   def push_async(pid, event, payload) do
-    GenServer.cast(pid, {:push, event, payload})
+    GenServer.cast(pid, {:push, event, payload, self()})
   end
 
   defp do_join(pid, sup_pid, topic, params, timeout) do

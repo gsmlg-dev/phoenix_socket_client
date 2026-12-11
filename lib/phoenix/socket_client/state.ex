@@ -9,6 +9,8 @@ defmodule Phoenix.SocketClient.State do
   @type t :: %__MODULE__{
           url: String.t(),
           json_library: module(),
+          codec: module(),
+          codec_opts: keyword(),
           params: map(),
           vsn: String.t(),
           auto_connect: boolean(),
@@ -58,6 +60,8 @@ defmodule Phoenix.SocketClient.State do
   defstruct [
     :url,
     :json_library,
+    :codec,
+    :codec_opts,
     :params,
     :vsn,
     :auto_connect,
