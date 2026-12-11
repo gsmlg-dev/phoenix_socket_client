@@ -165,12 +165,13 @@ defmodule Phoenix.SocketClient.Telemetry do
   }
 
   @doc """
-  Gets the current telemetry configuration.
+  Gets the current telemetry configuration, filling omitted filter and log-level
+  settings from defaults.
   """
   @spec config() :: map()
   def config do
-    stored_config = Application.get_env(:phoenix_socket_client, :telemetry, %{})
-    Map.merge(@default_config, stored_config)
+    stored_config = Application.get_env(:phoenix_socket_client, :telemetry, %{}) |> Map.new()
+    merge_config(@default_config, stored_config)
   end
 
   @doc """
@@ -182,12 +183,13 @@ defmodule Phoenix.SocketClient.Telemetry do
   end
 
   @doc """
-  Updates telemetry configuration.
+  Updates telemetry configuration. Partial filter and log-level updates retain
+  existing sibling settings.
   """
   @spec update_config(map()) :: :ok
   def update_config(new_config) when is_map(new_config) do
     current_config = config()
-    updated_config = Map.merge(current_config, new_config)
+    updated_config = merge_config(current_config, new_config)
     Application.put_env(:phoenix_socket_client, :telemetry, updated_config)
     :ok
   end
@@ -1496,5 +1498,12 @@ defmodule Phoenix.SocketClient.Telemetry do
       nil -> parts
       value -> ["#{key}=#{inspect(value)}" | parts]
     end
+  end
+
+  defp merge_config(config, updates) do
+    Map.merge(config, updates, fn
+      _key, current, update when is_map(current) and is_map(update) -> Map.merge(current, update)
+      _key, _current, update -> update
+    end)
   end
 end

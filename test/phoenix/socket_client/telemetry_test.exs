@@ -26,7 +26,15 @@ defmodule Phoenix.SocketClient.TelemetryTest do
   setup do
     start_supervised({Registry, keys: :unique, name: Registry.Connection})
 
-    # Reset telemetry config before each test
+    previous = Application.fetch_env(:phoenix_socket_client, :telemetry)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, config} -> Application.put_env(:phoenix_socket_client, :telemetry, config)
+        :error -> Application.delete_env(:phoenix_socket_client, :telemetry)
+      end
+    end)
+
     Telemetry.reset_config()
 
     :ok
@@ -180,6 +188,70 @@ defmodule Phoenix.SocketClient.TelemetryTest do
       assert is_map(config.filters)
       assert config.filters.exclude_heartbeats == false
       assert config.filters.min_duration_threshold == 0
+    end
+
+    test "partial application configuration retains defaults through duration spans" do
+      defaults = Telemetry.config()
+
+      Application.put_env(:phoenix_socket_client, :telemetry,
+        enabled: true,
+        filters: %{exclude_message_sends: true},
+        log_levels: %{connection: :warning}
+      )
+
+      config = Telemetry.config()
+      assert config.filters == Map.put(defaults.filters, :exclude_message_sends, true)
+      assert config.log_levels == Map.put(defaults.log_levels, :connection, :warning)
+
+      assert Telemetry.passes_filters?([:phoenix, :socket_client, :connection, :stop], %{
+               duration: 1
+             })
+
+      refute Telemetry.passes_filters?([:phoenix, :socket_client, :message, :send])
+
+      assert {:ok, %{status: :connecting}} =
+               Telemetry.span([:phoenix, :socket_client, :connection], %{}, fn ->
+                 {:ok, %{status: :connecting}}
+               end)
+
+      assert :ok = Telemetry.update_config(%{filters: %{exclude_heartbeats: true}})
+      assert Telemetry.config().filters == Map.put(config.filters, :exclude_heartbeats, true)
+      assert Telemetry.config().log_levels == config.log_levels
+    end
+
+    test "partial runtime updates preserve configured siblings and remaining defaults" do
+      defaults = Telemetry.config()
+
+      Application.put_env(:phoenix_socket_client, :telemetry, %{
+        filters: %{exclude_heartbeats: true, min_duration_threshold: 10},
+        log_levels: %{connection: :warning, error: :critical}
+      })
+
+      assert :ok =
+               Telemetry.update_config(%{
+                 filters: %{exclude_message_sends: true},
+                 log_levels: %{message: :info}
+               })
+
+      config = Telemetry.config()
+
+      assert config.filters ==
+               Map.merge(defaults.filters, %{
+                 exclude_heartbeats: true,
+                 exclude_message_sends: true,
+                 min_duration_threshold: 10
+               })
+
+      assert config.log_levels ==
+               Map.merge(defaults.log_levels, %{
+                 connection: :warning,
+                 error: :critical,
+                 message: :info
+               })
+
+      assert :ok = Telemetry.update_config(%{filters: %{exclude_system_metrics: true}})
+      assert Telemetry.config().filters == Map.put(config.filters, :exclude_system_metrics, true)
+      assert Telemetry.config().log_levels == config.log_levels
     end
 
     test "can update configuration" do

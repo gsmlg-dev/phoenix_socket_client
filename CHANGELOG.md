@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Discard late frames and encoding results from a retired connection.
+- Retain telemetry filter defaults when configuring just one filter, so socket
+  connection spans can finish with a partial configuration.
 
 ## [0.9.2] - 2026-11-27
 
